@@ -308,3 +308,89 @@ class TestZipUncompressedLimits:
         with pytest.raises(bs.BackupValidationError) as exc:
             bs.preview_backup(payload)
         assert exc.value.code in ("invalid_zip", "file_too_large")
+
+
+def test_strategy_backup_roundtrip(temp_env):
+    from zfundpilot import strategy
+
+    saved, _ = strategy.save_strategy("005827", {"budget_amount": 300, "note": "月投"})
+    payload = bs.export_backup_zip()
+    files = _zip_files(payload)
+    meta = json.loads(files["manifest.json"])["tables"]["fund_strategies"]
+    assert meta["rows"] == 1 and meta["columns"] == list(bs.TABLE_COLUMNS["fund_strategies"])
+    assert json.loads(files[meta["file"]])["fund_code"] == "005827"
+    strategy.delete_strategy("005827")
+    assert bs.preview_backup(payload).counts["fund_strategies"] == 1
+    assert bs.restore_backup(payload).counts["fund_strategies"] == 1
+    assert db.get_fund_strategy("005827") == saved
+
+
+def test_legacy_v2_without_strategies_warns_and_restores_empty(temp_env):
+    from zfundpilot import strategy
+
+    files = _zip_files(bs.export_backup_zip())
+    manifest = json.loads(files["manifest.json"])
+    assert manifest["format_version"] == 2
+    meta = manifest["tables"].pop("fund_strategies")
+    del files[meta["file"]]
+    files["manifest.json"] = json.dumps(manifest).encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    saved, _ = strategy.save_strategy("005827", {})
+    preview = bs.preview_backup(buf.getvalue())
+    assert preview.counts["fund_strategies"] == 0
+    assert preview.current_counts["fund_strategies"] == 1
+    assert any("策略" in text and "为空" in text for text in preview.warnings)
+    assert db.get_fund_strategy("005827") == saved
+    restored = bs.restore_backup(buf.getvalue())
+    assert restored.counts["fund_strategies"] == 0
+    assert not db.get_fund_strategies()
+    assert db.get_fund("005827").fund_name == "易方达蓝筹精选"
+    assert len(db.get_transactions_desc()) == 1
+
+
+def test_legacy_v2_compat_still_rejects_corrupt_strategies_and_missing_required_table(temp_env):
+    # 缺策略表按旧 v2 兼容，但已声明的策略文件仍须校验，其余必需表不能省略。
+    payload = bs.export_backup_zip()
+    damaged = _replace_member(payload, "tables/fund_strategies.jsonl", b"{}\n")
+    with pytest.raises(bs.BackupValidationError) as exc:
+        bs.preview_backup(damaged)
+    assert exc.value.code == "checksum_mismatch"
+    missing_required = _mutate_manifest(payload, lambda m: m["tables"].pop("funds"))
+    with pytest.raises(bs.BackupValidationError) as exc:
+        bs.preview_backup(missing_required)
+    assert exc.value.code == "table_mismatch"
+
+
+def test_strategy_backup_preflight_validates_config_and_requires_note(temp_env):
+    from zfundpilot import strategy
+
+    saved, _ = strategy.save_strategy("005827", {})
+    payload = bs.export_backup_zip()
+    assert bs.preview_backup(payload).counts["fund_strategies"] == 1
+    path = "tables/fund_strategies.jsonl"
+    valid = json.loads(_zip_files(payload)[path])
+    assert valid["note"] == ""
+
+    for row, error in [
+        ({**valid, "resume_drawdown": valid["pause_drawdown"]}, "invalid_strategy_config"),
+        ({**valid, "fund_code": "bad"}, "invalid_strategy_config"),
+        ({**valid, "budget_amount": 0}, "invalid_strategy_config"),
+        ({**valid, "note": None}, "missing_value"),
+        ({key: value for key, value in valid.items() if key != "note"}, "missing_value"),
+    ]:
+        # 更新校验和，确保预检走到业务字段校验而非校验和错误。
+        raw = bs._safe_jsonl([row])
+        broken = _replace_member(payload, path, raw)
+        checksum = bs._sha256(raw)
+        broken = _mutate_manifest(
+            broken,
+            lambda m, digest=checksum: m["tables"]["fund_strategies"].update(sha256=digest),
+        )
+        with pytest.raises(bs.BackupValidationError) as exc:
+            bs.preview_backup(broken)
+        assert exc.value.code == error
+        assert "第 1 行" in exc.value.message and "005827" not in exc.value.message
+    assert db.get_fund_strategy("005827") == saved

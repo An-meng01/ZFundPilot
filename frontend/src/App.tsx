@@ -15,6 +15,7 @@ import AIChat from "@/pages/AIChat"
 import Settings from "@/pages/Settings"
 import FundCompare from "@/pages/FundCompare"
 import Backtest from "@/pages/Backtest"
+import Strategy from "@/pages/Strategy"
 import Watchlist from "@/pages/Watchlist"
 import Screener from "@/pages/Screener"
 import Valuation from "@/pages/Valuation"
@@ -71,6 +72,7 @@ export default function App() {
           <Route path="valuation" element={<Valuation />} />
           <Route path="watchlist" element={<Watchlist />} />
           <Route path="backtest" element={<Backtest />} />
+          <Route path="strategies" element={<Strategy />} />
           <Route path="settings" element={<Settings />} />
           <Route path="*" element={<NotFound />} />
         </Route>

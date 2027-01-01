@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, analysis, config, db
+from . import __version__, analysis, config, db, strategy
 
 FORMAT_NAME = "zfundpilot-backup"
 FORMAT_VERSION = 2
@@ -62,6 +62,11 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "channel", "note", "enabled", "next_run", "last_run", "last_tx_id",
         "created_at", "updated_at",
     ),
+    "fund_strategies": (
+        "fund_code", "goal", "horizon_years", "budget_amount", "cadence",
+        "max_drawdown_limit", "max_volatility_limit", "pause_drawdown",
+        "resume_drawdown", "note", "created_at", "updated_at",
+    ),
     "watchlist": ("fund_code", "note", "group_name", "added_at", "revision"),
     "watchlist_tombstones": (
         "fund_code", "revision", "note", "group_name", "added_at", "deleted_at",
@@ -90,6 +95,9 @@ LEGACY_COLUMN_VARIANTS: dict[str, tuple[tuple[str, ...], ...]] = {
     ),),
 }
 
+# 旧 v2 备份可不含后续新增的表；若清单中包含该表，仍须通过完整预检。
+OPTIONAL_LEGACY_TABLES = {"fund_strategies"}
+
 # 唯一键用于预检重复行；与数据库约束保持一致（可有多组）。
 UNIQUE_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
     "funds": (("fund_code",),),
@@ -97,6 +105,7 @@ UNIQUE_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
     "nav_history": (("fund_code", "date"),),
     "portfolio_snapshots": (("id",), ("date",)),
     "auto_invest_plans": (("id",),),
+    "fund_strategies": (("fund_code",),),
     "watchlist": (("fund_code",),),
     "watchlist_tombstones": (("fund_code",),),
     "dividend_alerts": (("id",),),
@@ -112,6 +121,11 @@ REQUIRED_VALUES: dict[str, tuple[str, ...]] = {
     "nav_history": ("fund_code", "date", "nav"),
     "portfolio_snapshots": ("date", "total_cost", "total_value"),
     "auto_invest_plans": ("fund_code", "amount", "cadence"),
+    "fund_strategies": (
+        "fund_code", "goal", "horizon_years", "budget_amount", "cadence",
+        "max_drawdown_limit", "max_volatility_limit", "pause_drawdown",
+        "resume_drawdown", "note", "created_at", "updated_at",
+    ),
     "watchlist": ("fund_code",),
     "watchlist_tombstones": ("fund_code", "revision", "deleted_at"),
     "dividend_alerts": ("fund_code",),
@@ -408,9 +422,18 @@ def _check_rows(table: str, rows: list[dict[str, Any]]) -> None:
     required = REQUIRED_VALUES.get(table, ())
     for index, row in enumerate(rows, start=1):
         for key in required:
-            if row.get(key) is None or row.get(key) == "":
+            # 策略备注列必须存在且非 null；空字符串是合法的默认备注。
+            allow_empty = table == "fund_strategies" and key == "note"
+            if row.get(key) is None or (row.get(key) == "" and not allow_empty):
                 raise BackupValidationError(
                     "missing_value", f"{table} 第 {index} 行缺少 {key}")
+        if table == "fund_strategies":
+            try:
+                strategy.validate_strategy_config(row)
+            except (strategy.StrategyValidationError, OverflowError) as exc:
+                raise BackupValidationError(
+                    "invalid_strategy_config", f"{table} 第 {index} 行策略参数无效"
+                ) from exc
     keys = UNIQUE_KEYS.get(table)
     if not keys:
         return
@@ -448,7 +471,7 @@ def _inspect(data: bytes) -> tuple[Preview, dict[str, list[dict[str, Any]]]]:
                 "invalid_manifest", "manifest.tables 缺失或格式不正确")
         unknown = set(tables_meta) - set(TABLE_COLUMNS)
         missing = set(TABLE_COLUMNS) - set(tables_meta)
-        if unknown or missing:
+        if unknown or (missing - OPTIONAL_LEGACY_TABLES):
             raise BackupValidationError(
                 "table_mismatch",
                 "备份表清单与当前版本不匹配："
@@ -458,6 +481,10 @@ def _inspect(data: bytes) -> tuple[Preview, dict[str, list[dict[str, Any]]]]:
         counts: dict[str, int] = {}
         parsed: dict[str, list[dict[str, Any]]] = {}
         for table, columns in TABLE_COLUMNS.items():
+            if table in missing:
+                counts[table] = 0
+                parsed[table] = []
+                continue
             meta = tables_meta[table]
             accepted = [list(columns)] + [
                 list(variant)
@@ -503,6 +530,8 @@ def _inspect(data: bytes) -> tuple[Preview, dict[str, list[dict[str, Any]]]]:
         app_version = ""
     current_counts = _current_counts()
     warnings = _preview_warnings(counts, current_counts, created_at, app_version)
+    if "fund_strategies" in missing:
+        warnings.append("备份不含基金策略（旧版本），恢复后策略配置将为空")
     preview = Preview(
         format_version=FORMAT_VERSION,
         app_version=app_version,

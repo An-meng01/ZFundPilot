@@ -57,6 +57,14 @@ import type {
   ProposalActionResult,
   ProposalCountResponse,
   ProposalListResponse,
+  StrategyBacktestRequest,
+  StrategyBacktestResponse,
+  StrategyDefaultsResponse,
+  StrategyDeleteResponse,
+  StrategyDetailResponse,
+  StrategyListResponse,
+  StrategySaveRequest,
+  StrategySaveResponse,
 } from "./types"
 import { getToken, clearToken } from "@/lib/auth"
 import { getCurrentLang } from "@/i18n/LanguageContext"
@@ -720,5 +728,26 @@ export const api = {
     request<{ ok: boolean; updated: number }>("/notifications/dismiss", {
       method: "POST",
       body: JSON.stringify(ids ? { ids } : { all: true }),
+    }),
+
+  // 单基金策略（按基金代码隔离；代码始终走 encodeURIComponent，保留前导零）
+  getStrategies: () => request<StrategyListResponse>("/strategies"),
+  getStrategy: (fundCode: string) =>
+    request<StrategyDetailResponse>(`/strategies/${encodeURIComponent(fundCode)}`),
+  getStrategyDefaults: (fundCode: string) =>
+    request<StrategyDefaultsResponse>(`/strategies/defaults/${encodeURIComponent(fundCode)}`),
+  saveStrategy: (fundCode: string, payload: StrategySaveRequest) =>
+    request<StrategySaveResponse>(`/strategies/${encodeURIComponent(fundCode)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteStrategy: (fundCode: string) =>
+    request<StrategyDeleteResponse>(`/strategies/${encodeURIComponent(fundCode)}`, {
+      method: "DELETE",
+    }),
+  runStrategyBacktest: (fundCode: string, params: StrategyBacktestRequest = {}) =>
+    request<StrategyBacktestResponse>(`/strategies/${encodeURIComponent(fundCode)}/backtest`, {
+      method: "POST",
+      body: JSON.stringify(params),
     }),
 }

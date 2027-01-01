@@ -4,6 +4,7 @@ type Bilingual = { zh: string; en: string }
 
 // ── Fund types ──
 export const FUND_TYPES: Record<string, Bilingual> = {
+  "货币型": { zh: "货币型", en: "Money market" },
   "混合型": { zh: "混合型", en: "Hybrid" },
   "指数型": { zh: "指数型", en: "Index" },
   "债券型": { zh: "债券型", en: "Bond" },

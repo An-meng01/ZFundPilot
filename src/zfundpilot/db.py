@@ -296,6 +296,22 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_notifications_source
                 ON notifications(source_type, source_id);
 
+            -- 每只基金一份策略，仅用于分析与模拟，不驱动定投计划。
+            CREATE TABLE IF NOT EXISTS fund_strategies (
+                fund_code            TEXT PRIMARY KEY NOT NULL,
+                goal                 TEXT NOT NULL DEFAULT 'balanced_growth',
+                horizon_years        REAL NOT NULL DEFAULT 3,
+                budget_amount        REAL NOT NULL DEFAULT 1000,
+                cadence              TEXT NOT NULL DEFAULT 'month',
+                max_drawdown_limit   REAL NOT NULL DEFAULT 0.25,
+                max_volatility_limit REAL NOT NULL DEFAULT 0.25,
+                pause_drawdown       REAL NOT NULL DEFAULT 0.12,
+                resume_drawdown      REAL NOT NULL DEFAULT 0.06,
+                note                 TEXT NOT NULL DEFAULT '',
+                created_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at           TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+
             CREATE TABLE IF NOT EXISTS index_history (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 code       TEXT NOT NULL,
@@ -2860,6 +2876,59 @@ def dividend_alert_exists(fund_code: str, ex_date: str,
             (fund_code, ex_date, channel or ""),
         ).fetchone()
     return row is not None
+
+
+# ---------------------------------------------------------------------------
+# 单基金投资策略
+# ---------------------------------------------------------------------------
+_STRATEGY_SELECT = """
+    SELECT s.*,
+           COALESCE(f.fund_name, s.fund_code) AS fund_name,
+           COALESCE(f.fund_type, '') AS fund_type,
+           COALESCE(f.sector, '') AS sector,
+           COALESCE(f.risk_level, '') AS risk_level
+    FROM fund_strategies s
+    LEFT JOIN funds f ON f.fund_code = s.fund_code
+"""
+
+
+def get_fund_strategy(fund_code: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(_STRATEGY_SELECT + " WHERE s.fund_code = ?", (fund_code,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_fund_strategies() -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(_STRATEGY_SELECT + " ORDER BY s.fund_code").fetchall()
+    return [dict(row) for row in rows]
+
+
+def upsert_fund_strategy(strategy: dict[str, Any]) -> None:
+    """写入已校验的完整策略，更新时保留创建时间。"""
+    with get_connection() as conn:
+        conn.execute(
+            """INSERT INTO fund_strategies (
+                   fund_code, goal, horizon_years, budget_amount, cadence,
+                   max_drawdown_limit, max_volatility_limit, pause_drawdown, resume_drawdown, note
+               ) VALUES (
+                   :fund_code, :goal, :horizon_years, :budget_amount, :cadence,
+                   :max_drawdown_limit, :max_volatility_limit, :pause_drawdown, :resume_drawdown, :note
+               ) ON CONFLICT(fund_code) DO UPDATE SET
+                   goal=excluded.goal, horizon_years=excluded.horizon_years,
+                   budget_amount=excluded.budget_amount, cadence=excluded.cadence,
+                   max_drawdown_limit=excluded.max_drawdown_limit,
+                   max_volatility_limit=excluded.max_volatility_limit,
+                   pause_drawdown=excluded.pause_drawdown, resume_drawdown=excluded.resume_drawdown,
+                   note=excluded.note, updated_at=datetime('now','localtime')""",
+            strategy,
+        )
+
+
+def delete_fund_strategy(fund_code: str) -> bool:
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM fund_strategies WHERE fund_code = ?", (fund_code,))
+    return cur.rowcount > 0
 
 
 if __name__ == "__main__":

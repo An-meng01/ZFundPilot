@@ -1184,3 +1184,240 @@ export interface NotificationListResponse {
   items: NotificationItem[]
   pagination: { limit: number; offset: number; total: number; has_more: boolean }
 }
+
+// ── 单基金策略 ──
+export type StrategyGoal =
+  | "capital_preservation"
+  | "stable_income"
+  | "balanced_growth"
+  | "long_term_growth"
+
+export type StrategyCadence = "month" | "biweek" | "week"
+
+/** 当前判断的动作（动作徽章）。 */
+export type StrategyAction = "dca" | "pause" | "review"
+
+/** 回测计划期的动作（含无净值与重复期数）。 */
+export type StrategyPeriodAction = "dca" | "pause" | "review" | "no_nav" | "duplicate"
+
+export type StrategyConditionKey =
+  | "history"
+  | "freshness"
+  | "max_drawdown"
+  | "volatility"
+  | "pause_drawdown"
+  | "resume_drawdown"
+
+export type StrategyConditionUnit = "count" | "days" | "ratio"
+
+export type StrategyConditionStatus = "ok" | "triggered" | "watch" | "missing"
+
+export interface StrategyConfig {
+  fund_code: string
+  fund_name: string
+  fund_type: string
+  sector: string
+  risk_level?: string
+  goal: StrategyGoal
+  horizon_years: number
+  budget_amount: number
+  cadence: StrategyCadence
+  max_drawdown_limit: number
+  max_volatility_limit: number
+  pause_drawdown: number
+  resume_drawdown: number
+  note: string
+  created_at?: string
+  updated_at?: string
+}
+
+/** 保存请求：提交时百分比已换算为小数；省略字段由后端按默认值/原值处理。 */
+export interface StrategySaveRequest {
+  goal?: StrategyGoal
+  horizon_years?: number
+  budget_amount?: number
+  cadence?: StrategyCadence
+  max_drawdown_limit?: number
+  max_volatility_limit?: number
+  pause_drawdown?: number
+  resume_drawdown?: number
+  note?: string
+}
+
+export interface StrategyCondition {
+  key: StrategyConditionKey
+  actual: number | null
+  threshold: number | null
+  unit: StrategyConditionUnit
+  status: StrategyConditionStatus
+}
+
+export interface StrategyMetrics {
+  latest_nav: number | null
+  latest_nav_date: string | null
+  data_points: number
+  lookback_bars: number
+  lookback_points: number
+  lookback_start: string | null
+  data_start: string | null
+  data_end: string | null
+  drawdown_from_high: number | null
+  trailing_max_drawdown: number | null
+  annualized_volatility: number | null
+  period_return: number | null
+  stale_days: number | null
+}
+
+export interface StrategyEvaluation {
+  as_of: string
+  action: StrategyAction
+  code: string
+  reason: string
+  params: Record<string, unknown>
+  missing_data: string[]
+  conditions: StrategyCondition[]
+  metrics: StrategyMetrics
+}
+
+export interface StrategyPosition {
+  held: boolean
+  shares: number
+  market_value: number
+  total_cost: number
+  unrealized_pnl: number
+  return_rate: number | null
+  weight: number
+  latest_nav_date: string | null
+}
+
+export interface StrategyDetailResponse extends StrategyListItem {
+  ok: boolean
+}
+
+export interface StrategyDefaultsResponse {
+  ok: boolean
+  strategy: StrategyConfig
+}
+
+export interface StrategySaveResponse extends StrategyDetailResponse {
+  created: boolean
+}
+
+export interface StrategyListItem {
+  strategy: StrategyConfig
+  evaluation: StrategyEvaluation
+  position_available: boolean
+  position: StrategyPosition | null
+}
+
+export interface StrategyListResponse {
+  ok: boolean
+  items: StrategyListItem[]
+}
+
+export interface StrategyDeleteResponse {
+  ok: boolean
+  deleted: boolean
+}
+
+export interface StrategyBacktestRequest {
+  start_date?: string
+  end_date?: string
+}
+
+export interface StrategyPeriodDetail {
+  planned_date: string
+  actual_date: string | null
+  action: StrategyPeriodAction
+  code: string
+  reason: string
+  nav: number | null
+  amount: number
+  fee: number
+  invested: number
+  shares: number
+  cumulative_shares: number
+  cumulative_invested: number
+  decision_data_end: string | null
+  data_points: number
+  drawdown_from_high: number | null
+  trailing_max_drawdown: number | null
+  annualized_volatility: number | null
+}
+
+export interface StrategyActionCounts {
+  dca: number
+  pause: number
+  review: number
+  no_nav: number
+  duplicate: number
+}
+
+/**
+ * 策略回测结果：兼容现有 BacktestResult 的收益指标字段，并附加策略专属统计。
+ * status=failed 时收益指标可能缺省/为空，前端不得将其当作有效收益展示。
+ */
+export interface StrategyBacktestResult {
+  fund_code: string
+  fund_name?: string
+  strategy?: string
+  /** ok：完整覆盖；partial：有 no_nav/duplicate（code=partial_coverage）；failed：无有效收益 */
+  status: "ok" | "partial" | "failed"
+  code?: string
+  message?: string
+  period_start?: string | null
+  period_end?: string | null
+  data_start?: string | null
+  data_end?: string | null
+  missing_data?: string[]
+  valuation_date?: string | null
+  scheduled_periods?: number
+  executed_periods?: number
+  paused_periods?: number
+  review_periods?: number
+  no_nav_periods?: number
+  duplicate_periods?: number
+  action_counts?: Partial<StrategyActionCounts>
+  warmup_bars?: number
+  fee_ok?: boolean
+  fee_note?: string
+  nav_confirmation?: string
+  decision_data_rule?: string
+  assumptions?: string[]
+  caveats?: string[]
+  periods_detail?: StrategyPeriodDetail[]
+  // 以下为 BacktestResult 兼容字段；失败结果不保证提供
+  total_periods?: number
+  invested_capital?: number | null
+  total_fees?: number | null
+  final_value?: number | null
+  redemption_fee?: number | null
+  net_final_value?: number | null
+  total_return?: number | null
+  annualized_return?: number | null
+  max_drawdown?: number | null
+  sharpe_ratio?: number | null
+  curve?: BacktestCurvePoint[]
+}
+
+export interface StrategyBenchmark extends BacktestResult {
+  status?: "ok" | "partial" | "failed"
+  code?: string
+  message?: string
+}
+
+export interface StrategyBacktestComparisons {
+  dca: StrategyBenchmark | null
+  lumpsum: StrategyBenchmark | null
+}
+
+export interface StrategyBacktestResponse {
+  ok: boolean
+  fund_code: string
+  fund_name?: string
+  strategy?: StrategyConfig
+  result: StrategyBacktestResult
+  comparisons?: StrategyBacktestComparisons | null
+  message?: string
+  code?: string
+}

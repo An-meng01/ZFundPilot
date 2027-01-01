@@ -77,6 +77,7 @@ from . import (
     risk,
     scheduler,
     sparkline,
+    strategy,
     transaction_service,
     valuation,
     watchlist_service,
@@ -486,7 +487,12 @@ def _check_endpoint_rate_limit(request: Request, path: str) -> tuple[bool, int]:
         _REQ_SWEEP_COUNTER = 0
         _sweep_req_logs()
 
-    limits = _ENDPOINT_LIMITS.get(path)
+    if re.fullmatch(r"/api/strategies/[^/]+/backtest", path) and request.method == "POST":
+        # 同一 IP 的不同基金共用策略回测额度，不影响列表和详情查询。
+        path = "/api/strategies/{fund_code}/backtest"
+        limits = _ENDPOINT_LIMITS["/api/backtest/dca"]
+    else:
+        limits = _ENDPOINT_LIMITS.get(path)
     if not limits:
         for prefix, lim in _DOMAIN_LIMITS.items():
             if path.startswith(f"/api/{prefix}/"):
@@ -5678,6 +5684,38 @@ class DcaBacktestRequest(BaseModel):
         return self
 
 
+class StrategySaveRequest(BaseModel):
+    """省略字段在创建时取默认值、更新时保留原值。"""
+
+    model_config = ConfigDict(strict=True, allow_inf_nan=False, extra="forbid")
+
+    goal: Literal[
+        "capital_preservation", "stable_income", "balanced_growth", "long_term_growth"
+    ] | None = None
+    horizon_years: float | None = Field(default=None, ge=0.5, le=30)
+    budget_amount: float | None = Field(default=None, gt=0, le=100_000_000)
+    cadence: Literal["month", "biweek", "week"] | None = None
+    max_drawdown_limit: float | None = Field(default=None, gt=0, le=1)
+    max_volatility_limit: float | None = Field(default=None, gt=0, le=2)
+    pause_drawdown: float | None = Field(default=None, gt=0, le=1)
+    resume_drawdown: float | None = Field(default=None, ge=0, lt=1)
+    note: str | None = Field(default=None, max_length=200)
+
+
+class StrategyBacktestRequest(BaseModel):
+    """省略区间时由服务按最新净值日与策略期限推算。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_date: str | None = None
+    end_date: str | None = None
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def blank_dates(cls, value: str | None) -> str | None:
+        return value if value and value.strip() else None
+
+
 @app.post("/api/backtest/dca")
 def run_dca_backtest(req: DcaBacktestRequest) -> dict[str, Any]:
     results = backtest.run_dca_backtest(
@@ -5689,6 +5727,85 @@ def run_dca_backtest(req: DcaBacktestRequest) -> dict[str, Any]:
         include_lumpsum=req.include_lumpsum,
     )
     return {"results": [r.to_dict() for r in results], "ok": True, "message": ""}
+
+
+# ---------------------------------------------------------------------------
+# 单基金投资策略（配置 / 当前判断 / 历史回测）
+# ---------------------------------------------------------------------------
+@contextlib.contextmanager
+def _strategy_errors():
+    try:
+        yield
+    except strategy.StrategyNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except strategy.StrategyValidationError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/strategies")
+def list_fund_strategies() -> dict[str, Any]:
+    with _strategy_errors():
+        return {"ok": True, "items": strategy.list_strategy_details()}
+
+
+@app.get("/api/strategies/defaults/{fund_code}")
+def get_fund_strategy_defaults(fund_code: str) -> dict[str, Any]:
+    with _strategy_errors():
+        return {"ok": True, "strategy": strategy.get_strategy_defaults(fund_code)}
+
+
+@app.get("/api/strategies/{fund_code}")
+def get_fund_strategy(fund_code: str, as_of: str | None = None) -> dict[str, Any]:
+    with _strategy_errors():
+        return {"ok": True, **strategy.get_strategy_detail(fund_code, as_of=as_of)}
+
+
+@app.put("/api/strategies/{fund_code}")
+def save_fund_strategy(fund_code: str, req: StrategySaveRequest, request: Request) -> dict[str, Any]:
+    payload = req.model_dump(exclude_none=True)
+    with _strategy_errors():
+        saved, created = strategy.save_strategy(fund_code, payload)
+    db.log_audit(
+        "fund_strategy_save",
+        ip=_get_client_ip(request),
+        detail={"fund_code": saved["fund_code"], "created": created, "fields": sorted(payload)},
+    )
+    with _strategy_errors():
+        return {"ok": True, "created": created, **strategy.get_strategy_detail(fund_code)}
+
+
+@app.delete("/api/strategies/{fund_code}")
+def delete_fund_strategy(fund_code: str, request: Request) -> dict[str, Any]:
+    with _strategy_errors():
+        if not strategy.delete_strategy(fund_code):
+            raise HTTPException(404, f"基金 {fund_code} 尚未配置策略")
+    db.log_audit(
+        "fund_strategy_delete", ip=_get_client_ip(request), detail={"fund_code": fund_code}
+    )
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/strategies/{fund_code}/backtest")
+def run_fund_strategy_backtest(
+    fund_code: str, req: StrategyBacktestRequest, request: Request
+) -> dict[str, Any]:
+    with _strategy_errors():
+        payload = strategy.run_strategy_backtest(
+            fund_code, start_date=req.start_date, end_date=req.end_date
+        )
+    result = payload["result"]
+    db.log_audit(
+        "fund_strategy_backtest",
+        ip=_get_client_ip(request),
+        detail={
+            "fund_code": payload["fund_code"],
+            "period_start": result["period_start"],
+            "period_end": result["period_end"],
+            "status": result["status"],
+            "executed_periods": result["executed_periods"],
+        },
+    )
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -5715,7 +5832,7 @@ def export_transactions() -> Response:
 
 @app.get("/api/export/zip")
 def export_backup(request: Request) -> Response:
-    """全量备份导出（格式 v2：manifest + 12 张表 JSONL，含净值历史）。"""
+    """全量备份导出（格式 v2：manifest + 13 张表 JSONL，含净值历史和基金策略）。"""
     content = backup_service.export_backup_zip()
     db.log_audit("export_backup", ip=_get_client_ip(request), detail={})
     date_str = datetime.now(config.TIMEZONE).strftime("%Y%m%d")

@@ -363,7 +363,7 @@ class TestBackup:
             manifest = json.loads(zf.read("manifest.json"))
         assert all("notifications" not in n for n in names)
         assert "notifications" in manifest["excluded"]
-        # manifest 业务表清单不变（12 表）
-        assert len(manifest["tables"]) == 12
+        # manifest 业务表清单和备份白名单一致。
+        assert set(manifest["tables"]) == set(bs.TABLE_COLUMNS)
         bs.restore_backup(payload, username="tester")
         assert db.count_notifications() == 0

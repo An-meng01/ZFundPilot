@@ -15,6 +15,7 @@
 | `nav_history` | 基金净值历史 | `id` (自增)，`UNIQUE(fund_code, date)` |
 | `audit_log` | 审计日志（敏感操作记录） | `id` (自增) |
 | `auto_invest_plans` | 定投计划 | `id` (自增) |
+| `fund_strategies` | 单基金投资策略（分析/模拟/提醒配置） | `fund_code` |
 | `watchlist` | 自选关注列表 | `fund_code` |
 | `ai_usage` | AI token 用量记录 | `id` (自增) |
 | `preferences` | 偏好设置 key-value | `key` |
@@ -521,6 +522,29 @@ P3 Phase 2 新增。只存**业务引用与展示态**，业务状态仍在原�
 **备份**：不进入备份 ZIP（瞬态 UI 状态，`backup_service.EXCLUDED_TABLES`）；恢复备份时清空本表（随 `agent_operations`/`refresh_jobs`/`operation_proposals`），避免旧通知指向已替换数据。
 
 **API**（网页登录鉴权，不进 Agent scope；read/dismiss 不写审计）：`GET /api/notifications`（status/source_type 白名单 422，limit 1–1000 默认 50，offset）、`GET /api/notifications/count?status=unread`、`POST /api/notifications/read`、`POST /api/notifications/dismiss`（ids ≤500 或 all 二选一）。
+
+---
+
+## 17. fund_strategies — 单基金投资策略
+
+每只基金一行，以六位文本 `fund_code` 为主键，完整保留前导零。只保存策略配置；当前判断与回测结果即时计算、不落库。策略仅用于分析、模拟和提醒，不驱动自动交易或定投计划。
+
+| 字段 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| `fund_code` | TEXT | PRIMARY KEY NOT NULL | 基金代码（保留前导零） |
+| `goal` | TEXT | NOT NULL DEFAULT 'balanced_growth' | 投资目标：capital_preservation / stable_income / balanced_growth / long_term_growth |
+| `horizon_years` | REAL | NOT NULL DEFAULT 3 | 计划期限（年，0.5–30） |
+| `budget_amount` | REAL | NOT NULL DEFAULT 1000 | 每期预算（元，>0 且 ≤1 亿元；按分规范化） |
+| `cadence` | TEXT | NOT NULL DEFAULT 'month' | 定投频率：month / biweek / week |
+| `max_drawdown_limit` | REAL | NOT NULL DEFAULT 0.25 | 最大回撤上限（正小数） |
+| `max_volatility_limit` | REAL | NOT NULL DEFAULT 0.25 | 年化波动率上限 |
+| `pause_drawdown` | REAL | NOT NULL DEFAULT 0.12 | 暂停新增定投的回撤线 |
+| `resume_drawdown` | REAL | NOT NULL DEFAULT 0.06 | 恢复定投的回撤线 |
+| `note` | TEXT | NOT NULL DEFAULT '' | 备注（≤200 字） |
+| `created_at` | TEXT | NOT NULL DEFAULT datetime('now','localtime') | 创建时间 |
+| `updated_at` | TEXT | NOT NULL DEFAULT datetime('now','localtime') | 更新时间（upsert 时更新） |
+
+约束 `resume_drawdown < pause_drawdown < max_drawdown_limit` 由业务层校验；默认目标/期限/风险阈值在创建时按基金类型给出，更新时省略字段保留原值。表进入普通备份（`backup_service.TABLE_COLUMNS`）；旧 v2 备份可缺该表，预览告警、恢复为空。相关读写：`get_fund_strategy` / `get_fund_strategies` / `upsert_fund_strategy` / `delete_fund_strategy`。
 
 ---
 
