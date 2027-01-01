@@ -23,6 +23,21 @@ def ai_client(monkeypatch):
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _reset_web_search_capability_cache():
+    """避免一个用例探测到的“不支持 web_search 工具”缓存影响其它用例。"""
+    ai._WEB_SEARCH_UNSUPPORTED.clear()
+    yield
+    ai._WEB_SEARCH_UNSUPPORTED.clear()
+
+
+def _mock_async_client(monkeypatch, respond):
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(ai.httpx, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+
+
 def test_first_connection_uses_unsaved_settings(ai_client, monkeypatch):
     calls = []
 
@@ -190,3 +205,99 @@ def test_chat_sends_one_local_timestamp_for_current_message(ai_client, monkeypat
         {"role": "user", "content": f"[本轮发送时间 {expected}]\n昨天的呢"},
     ]
     assert "sent_at" not in requests[0]
+
+
+def test_default_endpoint_uses_openai_web_search_tool(monkeypatch):
+    monkeypatch.setattr(config, "AI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setattr(config, "AI_API_KEY", "test-key")
+    monkeypatch.setattr(config, "AI_MODEL", "gpt-x")
+    monkeypatch.setattr(config, "AI_WEB_SEARCH", True)
+    bodies = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        events = [{"choices": [{"delta": {"content": "有来源的回答"}}]}]
+        text = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, text=text + "data: [DONE]\n\n")
+
+    _mock_async_client(monkeypatch, respond)
+
+    async def collect():
+        return [
+            json.loads(event)
+            async for event in ai.chat_stream([{"role": "user", "content": "今天有什么新闻"}], "")
+        ]
+
+    events = asyncio.run(collect())
+    assert bodies[0]["tools"] == [{"type": "web_search"}]
+    assert events == [{"content": "有来源的回答"}, {"done": True}]
+
+
+def test_default_endpoint_falls_back_when_web_search_tool_rejected(monkeypatch):
+    monkeypatch.setattr(config, "AI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setattr(config, "AI_API_KEY", "test-key")
+    monkeypatch.setattr(config, "AI_MODEL", "gpt-x")
+    monkeypatch.setattr(config, "AI_WEB_SEARCH", True)
+    bodies = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get("tools"):
+            return httpx.Response(400, json={"error": {"message": "请求被拒绝"}})
+        events = [{"choices": [{"delta": {"content": "普通回答"}}]}]
+        text = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, text=text + "data: [DONE]\n\n")
+
+    _mock_async_client(monkeypatch, respond)
+
+    async def collect():
+        return [
+            json.loads(event)
+            async for event in ai.chat_stream([{"role": "user", "content": "问题"}], "")
+        ]
+
+    events = asyncio.run(collect())
+    assert events == [{"content": "普通回答"}, {"done": True}]
+    assert bodies[0]["tools"] == [{"type": "web_search"}]
+    assert "tools" not in bodies[1]
+    assert ("https://relay.example.com/v1", "gpt-x") in ai._WEB_SEARCH_UNSUPPORTED
+
+    # 已记住该端点不支持：下一次对话直接不带 tools，不再浪费一次失败请求
+    asyncio.run(collect())
+    assert len(bodies) == 3
+    assert "tools" not in bodies[2]
+
+
+def test_connection_uses_stream_and_probes_openai_web_search(monkeypatch):
+    calls = []
+
+    def post(url, *, headers, json, timeout):
+        calls.append(json)
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    monkeypatch.setattr(ai.httpx, "post", post)
+    result = ai.test_connection("https://relay.example.com/v1", "test-key", "gpt-x", True)
+
+    assert result == {"ok": True, "provider": "default", "model": "gpt-x", "has_search": True}
+    assert calls[0]["stream"] is True
+    assert calls[0]["tools"] == [{"type": "web_search"}]
+
+
+def test_connection_falls_back_when_web_search_tool_rejected(monkeypatch):
+    calls = []
+
+    def post(url, *, headers, json, timeout):
+        calls.append(json)
+        if json.get("tools"):
+            return httpx.Response(400, text='{"error":{"message":"请求被拒绝"}}')
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    monkeypatch.setattr(ai.httpx, "post", post)
+    result = ai.test_connection("https://relay.example.com/v1", "test-key", "gpt-x", True)
+
+    assert result == {"ok": True, "provider": "default", "model": "gpt-x", "has_search": False}
+    assert len(calls) == 2
+    assert calls[1]["stream"] is True
+    assert "tools" not in calls[1]
+    assert ai._build_tools("https://relay.example.com/v1", "gpt-x", True) == (None, {})

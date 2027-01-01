@@ -1,7 +1,8 @@
 """AI 投顾模块 — 持仓上下文构建 + 提供商识别 + LLM 流式调用（含联网搜索）。
 
 支持 OpenAI 兼容 API，根据 base_url 自动识别提供商（智谱/Kimi/通义千问/DeepSeek），
-并启用对应格式的联网搜索（web_search）。
+并启用对应格式的联网搜索（web_search）。通用 OpenAI 兼容接口则尝试 OpenAI 内置的
+web_search 工具（由上游服务端执行搜索），上游不支持时自动回退为普通对话。
 """
 
 from __future__ import annotations
@@ -207,6 +208,20 @@ def detect_provider(base_url: str) -> str:
     return "default"
 
 
+# 通用 OpenAI 兼容接口（含各类中转站）没有专用搜索参数，尝试 OpenAI 内置的
+# web_search 工具；若上游以 400/422 拒绝，记住该端点不支持，后续不再附带。
+_WEB_SEARCH_UNSUPPORTED: set[tuple[str, str]] = set()
+
+
+def _web_search_cache_key(base_url: str, model: str) -> tuple[str, str]:
+    return (base_url.rstrip("/").lower(), model)
+
+
+def _is_openai_web_search(tools: list | None) -> bool:
+    """是否为 OpenAI 内置 web_search 工具（区别于各厂商的私有工具格式）。"""
+    return tools == [{"type": "web_search"}]
+
+
 def _build_tools(base_url: str, model: str, web_search: bool) -> tuple[list | None, dict[str, Any]]:
     """根据提供商构建 web_search 工具参数。
 
@@ -232,14 +247,14 @@ def _build_tools(base_url: str, model: str, web_search: bool) -> tuple[list | No
             "enable_search": True,
             "search_options": {"forced_search": True},
         }
-    if (
-        provider == "deepseek"
-        and urlsplit(base_url).hostname == "api.deepseek.com"
-        and model == "deepseek-flash"
-    ):
-        return [{"type": "deepseek_web_search"}], {}
-    # 通用接口或不支持搜索的模型仅发送普通聊天请求
-    return None, {}
+    if provider == "deepseek":
+        if urlsplit(base_url).hostname == "api.deepseek.com" and model == "deepseek-flash":
+            return [{"type": "deepseek_web_search"}], {}
+        return None, {}
+    # 通用 OpenAI 兼容接口（default）：尝试 OpenAI 内置 web_search，上游不支持时由调用方回退
+    if _web_search_cache_key(base_url, model) in _WEB_SEARCH_UNSUPPORTED:
+        return None, {}
+    return [{"type": "web_search"}], {}
 
 
 def _build_system_prompt(context: str, has_search: bool = True) -> str:
@@ -333,24 +348,44 @@ def build_system_prompt(include_context: bool = True) -> str:
 
 
 def test_connection(base_url: str, api_key: str, model: str, web_search: bool) -> dict:
-    """发送最小非流式请求验证连接，不保存配置。"""
+    """发送最小流式请求验证连接，不保存配置。
+
+    部分中转站只接受流式请求（stream: true），因此不再使用非流式请求。
+    通用接口附带 OpenAI 内置 web_search 工具实际探测一次，被拒绝（400/422）
+    则记住并退回普通请求。
+    """
     if not base_url or not api_key or not model:
         return {"ok": False, "error": "配置不完整（Base URL / API Key / Model）"}
-    try:
-        url = f"{base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        body = {
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    def build_body(tools: list | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1,
-            "stream": False,
+            "stream": True,
         }
-        resp = httpx.post(url, headers=headers, json=body, timeout=config.AI_TIMEOUT_TEST)
+        if tools:
+            payload["tools"] = tools
+        return payload
+
+    try:
+        tools, extra_params = _build_tools(base_url, model, web_search)
+        openai_search = _is_openai_web_search(tools)
+        resp = httpx.post(
+            url, headers=headers, json=build_body(tools if openai_search else None),
+            timeout=config.AI_TIMEOUT_TEST,
+        )
+        if resp.status_code in (400, 422) and openai_search:
+            logger.info("AI 测试连接：接口拒绝 web_search 工具（%s），改为普通请求重试", resp.status_code)
+            _WEB_SEARCH_UNSUPPORTED.add(_web_search_cache_key(base_url, model))
+            tools = None
+            resp = httpx.post(url, headers=headers, json=build_body(None), timeout=config.AI_TIMEOUT_TEST)
         if resp.status_code == 200:
-            tools, extra_params = _build_tools(base_url, model, web_search)
             return {
                 "ok": True, "provider": detect_provider(base_url), "model": model,
                 "has_search": bool(tools or extra_params),
@@ -441,73 +476,86 @@ async def chat_stream(
     if tools:
         body["tools"] = tools
     body.update(extra_params)
+    openai_search = _is_openai_web_search(tools)
+    web_search_key = _web_search_cache_key(base_url, model)
 
     try:
         async with httpx.AsyncClient(timeout=config.AI_TIMEOUT_CHAT) as client:
-            # 第一轮流式请求
+            # 第一轮流式请求（通用接口不支持 web_search 工具时自动回退一次）
             tool_calls_deltas: list = []
             has_tool_calls = False
             search_started = False
             stream_failed = False
             usage_acc = {"prompt": 0, "completion": 0, "total": 0}
 
-            async with client.stream("POST", url, headers=headers, json=body) as resp:
-                if resp.status_code != 200:
-                    error_bytes = await resp.aread()
-                    error_msg = error_bytes.decode("utf-8", errors="replace")[:500]
-                    yield json.dumps(
-                        {"error": f"API 返回 {resp.status_code}: {error_msg}"},
-                        ensure_ascii=False,
-                    )
-                    return
+            for attempt in range(2):
+                async with client.stream("POST", url, headers=headers, json=body) as resp:
+                    if resp.status_code != 200:
+                        error_bytes = await resp.aread()
+                        if attempt == 0 and openai_search and resp.status_code in (400, 422):
+                            logger.info(
+                                "接口拒绝 web_search 工具（%s），回退为普通对话: %s",
+                                resp.status_code, error_bytes[:200],
+                            )
+                            _WEB_SEARCH_UNSUPPORTED.add(web_search_key)
+                            body.pop("tools", None)
+                            openai_search = False
+                            continue
+                        error_msg = error_bytes.decode("utf-8", errors="replace")[:500]
+                        yield json.dumps(
+                            {"error": f"API 返回 {resp.status_code}: {error_msg}"},
+                            ensure_ascii=False,
+                        )
+                        return
 
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data = line[6:]
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-
-                        # 捕获 token 用量（可能在单独的 chunk 中，此时 choices 为空数组）
-                        if "usage" in chunk and chunk["usage"]:
-                            u = chunk["usage"]
-                            usage_acc["prompt"] += u.get("prompt_tokens", 0) or 0
-                            usage_acc["completion"] += u.get("completion_tokens", 0) or 0
-                            usage_acc["total"] += u.get("total_tokens", 0) or 0
-
-                        if chunk.get("error"):
-                            stream_failed = True
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[6:]
+                        if data == "[DONE]":
                             break
+                        try:
+                            chunk = json.loads(data)
 
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue  # usage-only chunk 或心跳包
+                            # 捕获 token 用量（可能在单独的 chunk 中，此时 choices 为空数组）
+                            if "usage" in chunk and chunk["usage"]:
+                                u = chunk["usage"]
+                                usage_acc["prompt"] += u.get("prompt_tokens", 0) or 0
+                                usage_acc["completion"] += u.get("completion_tokens", 0) or 0
+                                usage_acc["total"] += u.get("total_tokens", 0) or 0
 
-                        choice = choices[0]
-                        delta = choice.get("delta", {})
+                            if chunk.get("error"):
+                                stream_failed = True
+                                break
 
-                        # DeepSeek 在服务端执行搜索，通过独立事件报告进度。
-                        server_tool_event = choice.get("server_tool_event") or {}
-                        if not search_started and server_tool_event.get("type") == "call_started":
-                            search_started = True
-                            yield json.dumps({"status": "searching"}, ensure_ascii=False)
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue  # usage-only chunk 或心跳包
 
-                        # 直接流式输出内容
-                        content = delta.get("content")
-                        if content:
-                            yield json.dumps({"content": content}, ensure_ascii=False)
+                            choice = choices[0]
+                            delta = choice.get("delta", {})
 
-                        # 收集 tool_calls（Kimi $web_search 多轮流）
-                        if "tool_calls" in delta:
-                            has_tool_calls = True
-                            tool_calls_deltas.append(delta["tool_calls"])
+                            # DeepSeek 在服务端执行搜索，通过独立事件报告进度。
+                            server_tool_event = choice.get("server_tool_event") or {}
+                            if not search_started and server_tool_event.get("type") == "call_started":
+                                search_started = True
+                                yield json.dumps({"status": "searching"}, ensure_ascii=False)
 
-                        if choice.get("finish_reason") == "tool_calls":
-                            has_tool_calls = True
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
+                            # 直接流式输出内容
+                            content = delta.get("content")
+                            if content:
+                                yield json.dumps({"content": content}, ensure_ascii=False)
+
+                            # 收集 tool_calls（Kimi $web_search 多轮流）
+                            if "tool_calls" in delta:
+                                has_tool_calls = True
+                                tool_calls_deltas.append(delta["tool_calls"])
+
+                            if choice.get("finish_reason") == "tool_calls":
+                                has_tool_calls = True
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            continue
+                    break
 
             # 如果返回了 tool_calls（Kimi 流程），处理多轮
             if not stream_failed and has_tool_calls and tool_calls_deltas:

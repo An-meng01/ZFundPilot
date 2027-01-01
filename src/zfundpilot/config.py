@@ -533,7 +533,8 @@ TRUSTED_PROXIES: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = (
 # ---------------------------------------------------------------------------
 # AI 配置存储在 data/ai_config.json 中。
 # 支持 OpenAI 兼容 API（OpenAI / 智谱 / Kimi / 通义千问 / DeepSeek 等）。
-# 联网搜索根据 base_url 自动识别提供商格式。
+# 联网搜索根据 base_url 自动识别提供商格式；
+# 通用 OpenAI 兼容接口尝试 OpenAI 内置 web_search 工具（不支持时自动回退普通对话）。
 
 AI_CONFIG_PATH = os.path.join(DATA_DIR, "ai_config.json")
 
