@@ -4,7 +4,24 @@
 
 ## 1. 快速选择
 
-改了什么就看对应范围，先用定向测试迭代，再跑全量：
+改了什么就看对应范围，先用定向测试迭代，再跑全量。**任何可能导入 `zfundpilot.config` 的 Python 测试或脚本（包括定向测试），都要先在进程启动前设置独立 `ZFUNDPILOT_HOME`**：`config.py` 在导入时就可能读取或初始化真实 `data/`（认证、账本、净值库），不能等测试开始后再补 patch。最小写法（在仓库根目录；`tmp/` 已被 git 忽略）：
+
+```powershell
+$tmp = Join-Path (Get-Location) ("tmp\test-home-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+$env:ZFUNDPILOT_HOME = $tmp
+try {
+    .venv\Scripts\python.exe -m pytest -q tests/test_strategy.py
+} finally {
+    Remove-Item Env:ZFUNDPILOT_HOME -ErrorAction SilentlyContinue
+    $resolved = (Resolve-Path -LiteralPath $tmp -ErrorAction SilentlyContinue).Path
+    if ($resolved -and $resolved.StartsWith((Join-Path (Get-Location) "tmp") + [IO.Path]::DirectorySeparatorChar)) {
+        Remove-Item -Recurse -Force -LiteralPath $resolved
+    }
+}
+```
+
+不要指向真实 `data/`，也不要删除不属于本次任务创建的目录。GPT 在项目内自测同样遵守本前置；测试进程必须只写这个临时 home 和临时 SQLite，并使用合成数据。
 
 | 改动 | 建议命令（定向） |
 | --- | --- |
@@ -16,23 +33,15 @@
 | 前端类型 + 构建 | `cd frontend; npx tsc --noEmit; npm run build` |
 | 桌面端 JS | `node --test desktop/test/*.test.cjs` |
 
-## 2. 全量后端测试（推荐隔离 home）
+## 2. 全量后端测试（必须隔离 home）
 
-如果本机 `data/auth.json` 已开启认证，部分假定“无认证”的 API 测试会返回 401；这是测试环境假设，不是产品失败。**不要为了让测试通过而删除或修改真实 `data/`**。把 `ZFUNDPILOT_HOME` 指向临时空目录即可隔离：
+如果本机 `data/auth.json` 已开启认证，部分假定“无认证”的 API 测试会返回 401；这是测试环境假设，不是产品失败。**不要为了让测试通过而删除或修改真实 `data/`**。使用第 1 节的临时 home 写法，只把 pytest 命令换成：
 
 ```powershell
-$tmp = Join-Path $env:TEMP ("zfundpilot-test-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tmp | Out-Null
-$env:ZFUNDPILOT_HOME = $tmp
-try {
-    .venv\Scripts\python.exe -m pytest -q
-} finally {
-    Remove-Item Env:ZFUNDPILOT_HOME -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force $tmp
-}
+.venv\Scripts\python.exe -m pytest -q -rs
 ```
 
-全量后端约 2,000 项；Windows 本机实测约 8–15 分钟（视负载而定，建议放后台）。Windows 隔离 home 的预期结果是约 **2028 passed、8 skipped、0 failed**：7 项 POSIX 权限测试 + 1 项 macOS 路径测试；用 `pytest -q -rs` 可看到跳过原因。只改策略/备份/前端时不必每次跑全量。若测试访问真实数据，先检查 `tests/` 夹具是否 patch 了 `config.DB_PATH` 或 `DATA_DIR`。
+全量后端约 2,000 项；Windows 本机实测约 8–15 分钟（视负载而定，建议放后台）。Windows 隔离 home 的预期结果是约 **2028 passed、8 skipped、0 failed**：7 项 POSIX 权限测试 + 1 项 macOS 路径测试；用 `-rs` 可看到跳过原因。只改策略/备份/前端时不必每次跑全量；但哪怕只跑定向测试也必须先隔离。若测试访问真实数据，先检查 `tests/` 夹具是否 patch 了 `config.DB_PATH` 或 `DATA_DIR`。
 
 ## 3. 平台专属测试
 

@@ -13,6 +13,7 @@
 
 ### Changed
 - 测试环境与平台适配：新增 [docs/TESTING.md](docs/TESTING.md)，记录按操作系统选择测试、平台专属用例跳过规则、临时 `ZFUNDPILOT_HOME` 隔离认证状态、代理变量隔离、前后端全量测试不要并发、旧大文件不要整文件格式化等经验；macOS 路径用例在 Windows 明确跳过，MCP 离线测试清理本机代理变量而不跳过测试。
+- GPT 协作方式调整：GPT 从“只写代码”转为共同设计与分层实现，可访问任务范围内的项目文件、公开网络资料并在项目内运行检查；项目外文件、密钥/凭据、真实用户数据、安装依赖、提交推送等边界仍需用户明确授权。`.agents/team.toml` 升级为 `version = 2`，新增可选 `architect`（6.3-astra 只读设计预审）、`light_implementer`（6.1-terra 轻量任务）、`fallback_models` 与 L0–L3 分级；`implementer` 默认 6.2-sol，6.2-astra 用于显式升级/路由回退，6.1-sol 仅作轻量回退；`scripts/team_mode.py` 支持新角色/策略字段并校验 root 角色模型一致。配套重写 `AGENTS.md`、`docs/DEV_TEAM.md`、`docs/DEV_SECURITY.md`、协作技能与角色/安全清单；DSH profile 的 `allowedModels` 新增 6.1 路由（profile 在仓库外，重置后需重配）。
 
 ## [0.32.1] - 2026-12-27
 

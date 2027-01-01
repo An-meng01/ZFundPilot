@@ -9,28 +9,47 @@
 #     不是每次都要用户逐次批准；产品取舍、数据口径或风险边界变化才需用户确认。
 #   - root_writes_code / independent_review 必须与 implementer / reviewer 的 actor
 #     一致，scripts/team_mode.py check 会校验。
-#   - 安全：GPT 经中转站调用时按不可信实现者处理。不要向 GPT 传密钥或用户 data/；
-#     lead 必须先审 diff/新文件再运行生成代码；详见 docs/DEV_SECURITY.md。
-#     当前 GPT 子智能体仍继承标准预设工具（含 shell/web），这是流程约束而非技术隔离。
+#
+# 协作边界：
+#   - GPT 是共同设计者与实现者：可读项目内代码/文档/测试/配置，可联网查公开资料，
+#     可在项目内运行测试/检查，并参与实现方式、算法、接口和风险取舍的讨论。
+#   - GPT 不得随意访问项目外文件；不得读取 .env、凭据、DSH profile、data/auth.json、
+#     data/secret.key；真实用户数据默认不读，确需读取时由用户明确确认范围，
+#     且不写入报告/日志/网络请求。
+#   - 安装依赖、改 DSH profile、Git 提交/推送、删除项目外内容等仍需用户明确同意。
+#   - 当前 GPT 子智能体继承标准预设工具（含 shell/web），项目边界主要靠指令、审查
+#     与任务范围约束，尚非技术沙箱；受限预设/沙箱如需技术强制再另行安装。
+#
+# 模型分层（按任务复杂度和成本分配）：
+#   - tianjin/gpt-6.3-astra：架构/算法/数据流/高风险取舍；只读设计预审与难点诊断。
+#   - tianjin/gpt-6.2-sol：默认实现者（常规功能、接口、测试、一般调试）。
+#   - tianjin/gpt-6.2-astra：路由回退，以及 6.2-sol 质量不足时的显式升级。
+#   - tianjin/gpt-6.1-terra：轻量实现（文案、小样式、机械重构、简单测试），仅由 lead 划入轻量范围后使用。
+#   - tianjin/gpt-6.1-sol：轻量任务的回退。
+#   - fallback_models 只用于路由故障时同职责回退；质量不足不能自动降级，应由 lead 显式升级（通常到 6.2-astra，设计问题交 6.3 诊断）。
+#   - aliyun/deepseek-v4.1-flash-1214：lead 与独立审查。
 #
 # 当前 DSH（profile: desktop）可用路由：
 #   aliyun/deepseek-v4.1-flash-1214
 #   tianjin/gpt-6.3-astra
 #   tianjin/gpt-6.2-astra
 #   tianjin/gpt-6.2-sol
-# 注意：第二个 provider 的真实 id 是 tianjin（不是 tianji）。
+#   tianjin/gpt-6.1-terra
+#   tianjin/gpt-6.1-sol
+# 注意：第二个 provider 的真实 id 是 tianjin（不是 tianji）。修改 profile 的
+# allowedModels 后，DSH 可能需要重启才能让子智能体模型发现读到新列表。
 
-version = 1
+version = 2
 active_mode = "deepseek-lead-gpt-implementer"
 
 
 # ---------------------------------------------------------------------------
-# 默认模式：DeepSeek 主导 + 审查，GPT 负责写代码。
+# 默认模式：DeepSeek 主导，GPT 共同设计 + 分层实现。
 # 根会话应为 aliyun/deepseek-v4.1-flash-1214。
 # ---------------------------------------------------------------------------
 [modes.deepseek-lead-gpt-implementer]
-label = "DeepSeek 主导审查 / GPT 实现"
-summary = "根会话 DeepSeek 负责计划、任务、审查与验收；GPT 子智能体写代码、测试并回报证据。"
+label = "DeepSeek 主导 / GPT 共设计、分层实现"
+summary = "DeepSeek 负责目标、口径、审查与验收；GPT 参与方案/算法讨论，6.3 负责只读设计预审，6.2/6.1 分层实现。"
 
 [modes.deepseek-lead-gpt-implementer.lead]
 actor = "root"
@@ -38,13 +57,32 @@ provider = "aliyun"
 model = "deepseek-v4.1-flash-1214"
 reasoning_effort = "high"
 
-[modes.deepseek-lead-gpt-implementer.implementer]
+[modes.deepseek-lead-gpt-implementer.architect]
 actor = "subagent"
 provider = "tianjin"
 model = "gpt-6.3-astra"
 reasoning_effort = "high"
+suggested_name = "gpt-architect"
+fallback_models = ["gpt-6.2-astra"]
+purpose = "非平凡任务的方案取舍、算法/数据流/接口设计、风险清单；只讨论，不直接改代码。"
+
+[modes.deepseek-lead-gpt-implementer.implementer]
+actor = "subagent"
+provider = "tianjin"
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
 suggested_name = "gpt-impl"
-fallback_models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+fallback_models = ["gpt-6.2-astra"]
+purpose = "默认实现者：常规功能、接口、测试、一般调试与文档同步。"
+
+[modes.deepseek-lead-gpt-implementer.light_implementer]
+actor = "subagent"
+provider = "tianjin"
+model = "gpt-6.1-terra"
+reasoning_effort = "medium"
+suggested_name = "gpt-light"
+fallback_models = ["gpt-6.1-sol"]
+purpose = "轻量实现：文案、小样式、机械重构、简单测试与低风险清理；范围小、验收清楚。"
 
 [modes.deepseek-lead-gpt-implementer.reviewer]
 actor = "root+subagent"
@@ -60,27 +98,32 @@ require_written_plan = true
 max_rework_rounds = 2
 require_tests = true
 commit = false
+gpt_design_partner = true
+gpt_project_access = true
+gpt_network_access = true
+gpt_runs_checks = true
 
 
 # ---------------------------------------------------------------------------
 # 备选模式：GPT 主导实现，DeepSeek 做独立审查。
-# 根会话应为 tianjin/gpt-6.3-astra；仅适合 GPT 已被技术隔离或用户明确信任其路由时。
-# 走不可信中转站时不要启用：GPT 会成为拥有完整工具（含 shell/web）的根会话。
+# 根会话应为 tianjin/gpt-6.2-sol；仅适合 GPT 已被技术隔离或用户明确信任其路由时。
+# 即使 GPT 主导，也应先与 DeepSeek 对齐目标/口径；复杂任务可临时升级主模型，
+# 但需同步本模式 lead/implementer 的 model，避免开工前模型不一致。
 # ---------------------------------------------------------------------------
 [modes.gpt-lead-deepseek-reviewer]
 label = "GPT 主导实现 / DeepSeek 独立审查"
-summary = "根会话 GPT 负责实现与集成；DeepSeek 子智能体独立审查代码、风险和回归。"
+summary = "根会话 GPT 负责方案与实现；DeepSeek 子智能体独立审查代码、风险和回归。"
 
 [modes.gpt-lead-deepseek-reviewer.lead]
 actor = "root"
 provider = "tianjin"
-model = "gpt-6.3-astra"
+model = "gpt-6.2-sol"
 reasoning_effort = "high"
 
 [modes.gpt-lead-deepseek-reviewer.implementer]
 actor = "root"
 provider = "tianjin"
-model = "gpt-6.3-astra"
+model = "gpt-6.2-sol"
 reasoning_effort = "high"
 
 [modes.gpt-lead-deepseek-reviewer.reviewer]
@@ -97,6 +140,10 @@ require_written_plan = true
 max_rework_rounds = 2
 require_tests = true
 commit = false
+gpt_design_partner = true
+gpt_project_access = true
+gpt_network_access = true
+gpt_runs_checks = true
 
 
 # ---------------------------------------------------------------------------
@@ -133,3 +180,7 @@ require_written_plan = true
 max_rework_rounds = 0
 require_tests = true
 commit = false
+gpt_design_partner = false
+gpt_project_access = false
+gpt_network_access = false
+gpt_runs_checks = false

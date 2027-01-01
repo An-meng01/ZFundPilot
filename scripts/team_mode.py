@@ -14,7 +14,10 @@ ACTORS = {
     "lead": ("root",),
     "implementer": ("root", "subagent"),
     "reviewer": ("root", "subagent", "root+subagent"),
+    "architect": ("subagent",),
+    "light_implementer": ("subagent",),
 }
+OPTIONAL_ROLES = ("architect", "light_implementer")
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 POLICY_FLAGS = (
     "root_writes_code",
@@ -22,6 +25,10 @@ POLICY_FLAGS = (
     "require_written_plan",
     "require_tests",
     "commit",
+    "gpt_design_partner",
+    "gpt_project_access",
+    "gpt_network_access",
+    "gpt_runs_checks",
 )
 ACTIVE_LINE = re.compile(
     r"""^[ \t]*(?:active_mode|"active_mode"|'active_mode')[ \t]*=[ \t]*"""
@@ -49,6 +56,8 @@ def validate_role(role: dict, name: str, path: str) -> None:
     model = require_string(role.get("model"), f"{path}.model")
     if role.get("reasoning_effort", "") not in EFFORTS:
         raise ValueError(f"{path}.reasoning_effort 必须为空或 {'/'.join(EFFORTS[1:])}")
+    if "purpose" in role:
+        require_string(role["purpose"], f"{path}.purpose")
 
     fallbacks = role.get("fallback_models", [])
     if not isinstance(fallbacks, list):
@@ -63,8 +72,8 @@ def validate_role(role: dict, name: str, path: str) -> None:
 
 def validate(config: dict) -> None:
     version = config.get("version")
-    if type(version) is not int or version != 1:
-        raise ValueError("version 必须是整数 1")
+    if type(version) is not int or version != 2:
+        raise ValueError("version 必须是整数 2")
     active = require_string(config.get("active_mode"), "active_mode")
     modes = require_table(config.get("modes"), "modes")
     if active not in modes:
@@ -76,6 +85,8 @@ def validate(config: dict) -> None:
         mode = require_table(value, path)
         require_string(mode.get("label"), f"{path}.label")
         for name in ACTORS:
+            if name in OPTIONAL_ROLES and name not in mode:
+                continue
             role = require_table(mode.get(name), f"{path}.{name}")
             validate_role(role, name, f"{path}.{name}")
 
@@ -99,6 +110,12 @@ def validate(config: dict) -> None:
                 f"{path}.policy.independent_review={str(policy['independent_review']).lower()} 时，"
                 f"reviewer.actor 必须是 {' 或 '.join(reviewers)}"
             )
+        for name in ("implementer", "reviewer"):
+            role = mode[name]
+            if role["actor"] == "root":
+                for field in ("provider", "model"):
+                    if role[field] != mode["lead"][field]:
+                        raise ValueError(f"{path}.{name}.{field} 必须与 {path}.lead.{field} 一致")
 
 
 def list_modes(config: dict) -> None:
@@ -108,11 +125,17 @@ def list_modes(config: dict) -> None:
         marker = "* 当前" if key == active else " "
         print(f"\n{marker} {key}：{mode['label']}")
         for name in ACTORS:
+            if name not in mode:
+                continue
             role = mode[name]
             route = f"{role['provider']}/{role['model']}"
-            if effort := role.get("reasoning_effort"):
-                route += f" reasoning_effort={effort}"
-            print(f"  {name} ({role['actor']}): {route}")
+            effort = role.get("reasoning_effort") or "default"
+            print(f"  {name} ({role['actor']}): {route} reasoning_effort={effort}")
+            if "purpose" in role:
+                print(f"    purpose: {role['purpose']}")
+            if "fallback_models" in role:
+                models = ", ".join(role["fallback_models"]) or "[]"
+                print(f"    fallback_models: {models}")
         policy = mode["policy"]
         flags = ", ".join(f"{key}={str(policy[key]).lower()}" for key in POLICY_FLAGS)
         print(f"  policy: {flags}, max_rework_rounds={policy['max_rework_rounds']}")

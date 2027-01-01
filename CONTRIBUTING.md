@@ -6,7 +6,7 @@
 
 ### AI 协作开发（DSH）
 
-本仓库默认使用 DSH 的 **DeepSeek 主导/审查、GPT 实现** 协作模式：根会话负责计划、任务、审查与验收，GPT 子智能体负责写代码和测试；也可以在 `.agents/team.toml` 切换到 GPT 主导或单模型模式。入口见 [AGENTS.md](AGENTS.md)，操作说明、模式切换和模型路由见 [docs/DEV_TEAM.md](docs/DEV_TEAM.md)，GPT 中转站安全边界见 [docs/DEV_SECURITY.md](docs/DEV_SECURITY.md)。`AGENTS.md` 中的团队规则适用于人工与 AI 协作，不替代下面的人工开发步骤。
+本仓库默认使用 DSH 的 **DeepSeek 主导/审查、GPT 共同设计并分层实现** 协作模式：根会话负责问题定义、计划、口径、审查与验收；GPT 参与实现方式、算法/数据流和接口的讨论，并按任务复杂度分层使用 6.3（设计预审）、6.2（默认实现/升级）与 6.1（轻量任务）。也可以在 `.agents/team.toml` 切换到 GPT 主导或单模型模式。入口见 [AGENTS.md](AGENTS.md)，操作说明、模式切换和模型路由见 [docs/DEV_TEAM.md](docs/DEV_TEAM.md)，GPT 的项目/网络访问边界见 [docs/DEV_SECURITY.md](docs/DEV_SECURITY.md)。`AGENTS.md` 中的团队规则适用于人工与 AI 协作，不替代下面的人工开发步骤。
 
 ### 按操作系统测试
 

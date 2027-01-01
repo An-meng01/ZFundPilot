@@ -13,6 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path("scripts/team_mode.py")
 CONFIG = Path(".agents/team.toml")
+DEFAULT_MODE = "deepseek-lead-gpt-implementer"
+GPT_POLICY_FLAGS = (
+    "gpt_design_partner",
+    "gpt_project_access",
+    "gpt_network_access",
+    "gpt_runs_checks",
+)
 
 
 @pytest.fixture
@@ -37,18 +44,36 @@ def cli(config, *args):
 
 def test_list_from_other_directory(config):
     text = config.read_bytes()
-    active = tomllib.loads(text.decode())["active_mode"]
+    parsed = tomllib.loads(text.decode())
+    active = parsed["active_mode"]
     result = cli(config, "list")
     assert result.returncode == 0, result.stderr
     assert f"active_mode = {active}" in result.stdout
     assert f"* 当前 {active}" in result.stdout
     assert "GPT 主导实现 / DeepSeek 独立审查" in result.stdout
-    assert "lead (root): tianjin/gpt-6.3-astra" in result.stdout
-    assert "implementer (subagent): tianjin/gpt-6.3-astra" in result.stdout
+    assert "lead (root): tianjin/gpt-6.2-sol" in result.stdout
     assert "reviewer (root+subagent): aliyun/deepseek-v4.1-flash-1214" in result.stdout
-    assert "reasoning_effort=high" in result.stdout
+    for role, route in (
+        ("implementer", "tianjin/gpt-6.2-sol reasoning_effort=high"),
+        ("architect", "tianjin/gpt-6.3-astra reasoning_effort=high"),
+        ("light_implementer", "tianjin/gpt-6.1-terra reasoning_effort=medium"),
+    ):
+        details = parsed["modes"][DEFAULT_MODE][role]
+        fallbacks = ", ".join(details["fallback_models"])
+        assert (
+            f"  {role} (subagent): {route}\n"
+            f"    purpose: {details['purpose']}\n"
+            f"    fallback_models: {fallbacks}\n"
+        ) in result.stdout
+    assert result.stdout.count("\n  architect (") == 1
+    assert result.stdout.count("\n  light_implementer (") == 1
     assert "require_written_plan=true" in result.stdout
     assert "max_rework_rounds=0" in result.stdout
+    policies = [line for line in result.stdout.splitlines() if line.startswith("  policy:")]
+    assert len(policies) == len(parsed["modes"])
+    for line, mode in zip(policies, parsed["modes"].values(), strict=True):
+        for flag in GPT_POLICY_FLAGS:
+            assert f"{flag}={str(mode['policy'][flag]).lower()}" in line
     assert config.read_bytes() == text
 
 
@@ -58,6 +83,18 @@ def test_check(config):
     assert result.returncode == 0, result.stderr
     assert "校验通过" in result.stdout
     assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("target", ["deepseek-solo", "gpt-lead-deepseek-reviewer"])
+def test_modes_without_optional_roles_can_be_active(config, target):
+    modes = tomllib.loads(config.read_text(encoding="utf-8"))["modes"]
+    assert "architect" not in modes[target]
+    assert "light_implementer" not in modes[target]
+    result = cli(config, "set", target)
+    assert result.returncode == 0, result.stderr
+    result = cli(config, "check")
+    assert result.returncode == 0, result.stderr
+    assert f"active_mode = {target}" in result.stdout
 
 
 def test_set_only_changes_top_level_value(config):
@@ -74,7 +111,7 @@ def test_set_only_changes_top_level_value(config):
     result = cli(config, "--file", custom, "set", target)
     assert result.returncode == 0, result.stderr
     assert "已切换" in result.stdout and "新开 DSH 会话" in result.stdout
-    assert "tianjin/gpt-6.3-astra" in result.stdout
+    assert "tianjin/gpt-6.2-sol" in result.stdout
     assert "不会修改 DSH 模型设置" in result.stdout
     expected = original.replace("deepseek-solo", target)
     assert custom.read_bytes() == before.replace(original.encode(), expected.encode())
@@ -91,7 +128,8 @@ def test_unknown_mode_does_not_write(config):
 @pytest.mark.parametrize(
     ("old", "new", "field"),
     [
-        ("version = 1", "version = true", "version"),
+        ("version = 2", "version = 1", "version"),
+        ("version = 2", "version = true", "version"),
         ('active_mode = "', 'active_mode = "missing-', "active_mode"),
         ('label = "', 'other = "', "label"),
         ('actor = "root"', 'actor = "subagent"', "actor"),
@@ -106,10 +144,6 @@ def test_unknown_mode_does_not_write(config):
         ("require_written_plan = true", "require_written_plan = 1", "require_written_plan"),
         ("require_tests = true", "require_tests = 1", "require_tests"),
         ("commit = false", "", "commit"),
-        ('"gpt-6.2-sol"', '"gpt-6.2-astra"', "fallback_models"),
-        ('"gpt-6.2-sol"', '""', "fallback_models"),
-        ('"gpt-6.2-sol"', "42", "fallback_models"),
-        ("fallback_models = [", "fallback_models = true #", "fallback_models"),
     ],
 )
 def test_invalid_config_rejected_by_check_and_set(config, old, new, field):
@@ -117,6 +151,43 @@ def test_invalid_config_rejected_by_check_and_set(config, old, new, field):
     assert old in text
     invalid = text.replace(old, new, 1).encode()
     assert_rejected(config, invalid, field)
+
+
+@pytest.mark.parametrize(
+    "value", ['["gpt-6.2-sol"]', '["duplicate", "duplicate"]', '[""]', "[42]", "true"]
+)
+def test_invalid_fallback_rejected_by_check_and_set(config, value):
+    path = f"modes.{DEFAULT_MODE}.implementer"
+    invalid = replace_table_field(
+        config, path, 'fallback_models = ["gpt-6.2-astra"]', f"fallback_models = {value}"
+    )
+    assert_rejected(config, invalid, f"{path}.fallback_models")
+
+
+@pytest.mark.parametrize("role", ["architect", "light_implementer"])
+@pytest.mark.parametrize(
+    ("old", "new", "field"),
+    [
+        ('actor = "subagent"\n', 'actor = "root"\n', "actor"),
+        ('provider = "tianjin"\n', "", "provider"),
+        ('model = "', 'unused = "', "model"),
+        ('reasoning_effort = "', 'reasoning_effort = 1 # "', "reasoning_effort"),
+        ('purpose = "', 'purpose = 1 # "', "purpose"),
+    ],
+)
+def test_invalid_optional_role_rejected_by_check_and_set(config, role, old, new, field):
+    path = f"modes.{DEFAULT_MODE}.{role}"
+    invalid = replace_table_field(config, path, old, new)
+    assert_rejected(config, invalid, f"{path}.{field}")
+
+
+@pytest.mark.parametrize("flag", GPT_POLICY_FLAGS)
+@pytest.mark.parametrize("value", ["", "1"], ids=["missing", "non-boolean"])
+def test_invalid_gpt_policy_flag_rejected_by_check_and_set(config, flag, value):
+    path = "modes.deepseek-solo.policy"
+    replacement = f"{flag} = {value}" if value else ""
+    invalid = replace_table_field(config, path, f"{flag} = false", replacement)
+    assert_rejected(config, invalid, f"{path}.{flag}")
 
 
 @pytest.mark.parametrize(
@@ -132,13 +203,40 @@ def test_invalid_config_rejected_by_check_and_set(config, old, new, field):
 def test_inconsistent_policy_rejected_by_check_and_set(config, mode, flag, actor_field):
     text = config.read_text(encoding="utf-8")
     current = tomllib.loads(text)["modes"][mode]["policy"][flag]
-    prefix, header, rest = text.partition(f"[modes.{mode}.policy]")
-    assert header
-    rest = rest.replace(
-        f"{flag} = {str(current).lower()}", f"{flag} = {str(not current).lower()}", 1
+    path = f"modes.{mode}.policy"
+    invalid = replace_table_field(
+        config, path, f"{flag} = {str(current).lower()}", f"{flag} = {str(not current).lower()}"
     )
-    invalid = (prefix + header + rest).encode()
-    assert_rejected(config, invalid, f"modes.{mode}.policy.{flag}", actor_field)
+    assert_rejected(config, invalid, f"{path}.{flag}", actor_field)
+
+
+@pytest.mark.parametrize(
+    ("mode", "role"),
+    [("gpt-lead-deepseek-reviewer", "implementer"), ("deepseek-solo", "reviewer")],
+)
+@pytest.mark.parametrize("field", ["provider", "model"])
+def test_inconsistent_root_route_rejected_by_check_and_set(config, mode, role, field):
+    path = f"modes.{mode}.{role}"
+    invalid = replace_table_field(config, path, f'{field} = "', f'{field} = "other-')
+    assert_rejected(config, invalid, f"{path}.{field}", f"modes.{mode}.lead.{field}")
+
+
+def test_combined_reviewer_can_use_a_different_route(config):
+    path = f"modes.{DEFAULT_MODE}.reviewer"
+    updated = replace_table_field(config, path, 'model = "', 'model = "other-')
+    config.write_bytes(updated)
+    result = cli(config, "check")
+    assert result.returncode == 0, result.stderr
+
+
+def replace_table_field(config, path, old, new):
+    text = config.read_text(encoding="utf-8")
+    prefix, header, rest = text.partition(f"\n[{path}]\n")
+    assert header
+    table, next_header, following = rest.partition("\n[")
+    assert old in table
+    updated = table.replace(old, new, 1)
+    return (prefix + header + updated + next_header + following).encode()
 
 
 def assert_rejected(config, invalid, *fields):
