@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from zfundpilot import agent_tokens, api, config, db
@@ -20,6 +21,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestFrozenDataDir:
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows 的用户目录解析不使用 macOS 路径测试设置的 HOME"
+    )
     def test_macos_uses_application_support(self, monkeypatch, tmp_path):
         home = tmp_path / "home"
         home.mkdir()

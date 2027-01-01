@@ -4,6 +4,14 @@
 
 ## 开发环境
 
+### AI 协作开发（DSH）
+
+本仓库默认使用 DSH 的 **DeepSeek 主导/审查、GPT 实现** 协作模式：根会话负责计划、任务、审查与验收，GPT 子智能体负责写代码和测试；也可以在 `.agents/team.toml` 切换到 GPT 主导或单模型模式。入口见 [AGENTS.md](AGENTS.md)，操作说明、模式切换和模型路由见 [docs/DEV_TEAM.md](docs/DEV_TEAM.md)，GPT 中转站安全边界见 [docs/DEV_SECURITY.md](docs/DEV_SECURITY.md)。`AGENTS.md` 中的团队规则适用于人工与 AI 协作，不替代下面的人工开发步骤。
+
+### 按操作系统测试
+
+Windows 与 Linux/macOS 的测试差异、平台专属用例的跳过规则、隔离 `data/auth.json`/代理环境的方法，以及并发测试、格式化等实用技巧，见 [docs/TESTING.md](docs/TESTING.md)。Windows 上不需要运行 macOS 桌面路径测试；POSIX 权限测试在 Windows 会明确跳过。
+
 ### 后端（FastAPI + SQLite）
 
 ```bash

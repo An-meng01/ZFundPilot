@@ -1,0 +1,135 @@
+# ZFundPilot 的 DSH 协作模式配置。
+#
+# 使用方式：
+#   - 根会话在开始开发任务前读取 active_mode，并加载 fund-dev-team 技能。
+#   - 修改 active_mode 后新开一个 DSH 会话，并让根会话模型与 lead 一致。
+#   - 模型路由必须使用 DSH 中的真实 provider/model id；不要在仓库里写 API Key。
+#   - 查看/切换/校验：python scripts/team_mode.py list|set|check
+#   - policy.require_written_plan：lead 委派前必须形成并确认自己的书面计划，
+#     不是每次都要用户逐次批准；产品取舍、数据口径或风险边界变化才需用户确认。
+#   - root_writes_code / independent_review 必须与 implementer / reviewer 的 actor
+#     一致，scripts/team_mode.py check 会校验。
+#   - 安全：GPT 经中转站调用时按不可信实现者处理。不要向 GPT 传密钥或用户 data/；
+#     lead 必须先审 diff/新文件再运行生成代码；详见 docs/DEV_SECURITY.md。
+#     当前 GPT 子智能体仍继承标准预设工具（含 shell/web），这是流程约束而非技术隔离。
+#
+# 当前 DSH（profile: desktop）可用路由：
+#   aliyun/deepseek-v4.1-flash-1214
+#   tianjin/gpt-6.3-astra
+#   tianjin/gpt-6.2-astra
+#   tianjin/gpt-6.2-sol
+# 注意：第二个 provider 的真实 id 是 tianjin（不是 tianji）。
+
+version = 1
+active_mode = "deepseek-lead-gpt-implementer"
+
+
+# ---------------------------------------------------------------------------
+# 默认模式：DeepSeek 主导 + 审查，GPT 负责写代码。
+# 根会话应为 aliyun/deepseek-v4.1-flash-1214。
+# ---------------------------------------------------------------------------
+[modes.deepseek-lead-gpt-implementer]
+label = "DeepSeek 主导审查 / GPT 实现"
+summary = "根会话 DeepSeek 负责计划、任务、审查与验收；GPT 子智能体写代码、测试并回报证据。"
+
+[modes.deepseek-lead-gpt-implementer.lead]
+actor = "root"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+
+[modes.deepseek-lead-gpt-implementer.implementer]
+actor = "subagent"
+provider = "tianjin"
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
+suggested_name = "gpt-impl"
+fallback_models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+
+[modes.deepseek-lead-gpt-implementer.reviewer]
+actor = "root+subagent"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+suggested_name = "ds-review"
+
+[modes.deepseek-lead-gpt-implementer.policy]
+root_writes_code = false
+independent_review = true
+require_written_plan = true
+max_rework_rounds = 2
+require_tests = true
+commit = false
+
+
+# ---------------------------------------------------------------------------
+# 备选模式：GPT 主导实现，DeepSeek 做独立审查。
+# 根会话应为 tianjin/gpt-6.3-astra；仅适合 GPT 已被技术隔离或用户明确信任其路由时。
+# 走不可信中转站时不要启用：GPT 会成为拥有完整工具（含 shell/web）的根会话。
+# ---------------------------------------------------------------------------
+[modes.gpt-lead-deepseek-reviewer]
+label = "GPT 主导实现 / DeepSeek 独立审查"
+summary = "根会话 GPT 负责实现与集成；DeepSeek 子智能体独立审查代码、风险和回归。"
+
+[modes.gpt-lead-deepseek-reviewer.lead]
+actor = "root"
+provider = "tianjin"
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
+
+[modes.gpt-lead-deepseek-reviewer.implementer]
+actor = "root"
+provider = "tianjin"
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
+
+[modes.gpt-lead-deepseek-reviewer.reviewer]
+actor = "subagent"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+suggested_name = "ds-review"
+
+[modes.gpt-lead-deepseek-reviewer.policy]
+root_writes_code = true
+independent_review = true
+require_written_plan = true
+max_rework_rounds = 2
+require_tests = true
+commit = false
+
+
+# ---------------------------------------------------------------------------
+# 降级/小任务模式：只用 DeepSeek。
+# 适用于 GPT 路由不可用、任务很小，或用户明确要求独立完成时。
+# 根会话应为 aliyun/deepseek-v4.1-flash-1214。
+# ---------------------------------------------------------------------------
+[modes.deepseek-solo]
+label = "DeepSeek 独立开发（小任务/降级）"
+summary = "根会话 DeepSeek 自己实现并自审，不启动 GPT 或独立审查子智能体。"
+
+[modes.deepseek-solo.lead]
+actor = "root"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+
+[modes.deepseek-solo.implementer]
+actor = "root"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+
+[modes.deepseek-solo.reviewer]
+actor = "root"
+provider = "aliyun"
+model = "deepseek-v4.1-flash-1214"
+reasoning_effort = "high"
+
+[modes.deepseek-solo.policy]
+root_writes_code = true
+independent_review = false
+require_written_plan = true
+max_rework_rounds = 0
+require_tests = true
+commit = false

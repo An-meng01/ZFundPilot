@@ -20,6 +20,10 @@ def _run(coro):
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
+    # httpx 构造客户端时就会解析代理配置，避免本机代理规则干扰离线测试。
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.setenv("ZFUNDPILOT_BASE_URL", "http://zfund.test")
     monkeypatch.setenv("ZFUNDPILOT_AGENT_TOKEN", "zfag_test")
 
